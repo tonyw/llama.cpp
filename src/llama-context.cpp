@@ -930,6 +930,29 @@ void llama_context::sched_reserve() {
         }
     }
 
+    // [kv-ram-log] report per-GPU device memory after all buffers are allocated;
+    // near-zero free memory means the driver will silently page buffers into system RAM
+    // (Windows sysmem fallback) and throughput collapses - warn so it is visible in the log
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        ggml_backend_buffer_type_t buft2 = backend_buft[i];
+        if (ggml_backend_buft_is_host(buft2)) {
+            continue;
+        }
+        ggml_backend_dev_t dev2 = ggml_backend_buft_get_device(buft2);
+        if (dev2) {
+            size_t mem_free = 0;
+            size_t mem_total = 0;
+            ggml_backend_dev_memory(dev2, &mem_free, &mem_total);
+            LLAMA_LOG_INFO("%s: %10s device memory after init: free %8.2f / total %8.2f MiB\n",
+                    __func__, ggml_backend_buft_name(buft2),
+                    mem_free / 1024.0 / 1024.0, mem_total / 1024.0 / 1024.0);
+            if (mem_free < 512ull*1024*1024) {
+                LLAMA_LOG_WARN("%s: %10s free device memory critically low (%.0f MiB left) - buffers will spill into SYSTEM RAM (silent PCIe paging, massive slowdown). Reduce -c (context), lower -ngl, or reduce --parallel.\n",
+                        __func__, ggml_backend_buft_name(buft2), mem_free / 1024.0 / 1024.0);
+            }
+        }
+    }
+
     {
         const bool diff = n_nodes_pp != n_nodes_tg || n_splits_pp != n_splits_tg ||
                           n_inputs_pp != n_inputs_tg || n_input_tensors_pp != n_input_tensors_tg;
@@ -4575,7 +4598,6 @@ llama_context * llama_init_from_model(
             model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
             model->arch == LLM_ARCH_HY_V4 ||
             model->arch == LLM_ARCH_MINIMAX_M3 ||
-            model->arch == LLM_ARCH_QWEN4EXP ||
             model->arch == LLM_ARCH_DFLASH)) {
         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
         return nullptr;

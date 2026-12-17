@@ -278,6 +278,12 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+
+        // [kv-ram-log] KV cache landed in system RAM: every attention step reads/writes it over PCIe
+        if (ggml_backend_buffer_is_host(buf)) {
+            LLAMA_LOG_WARN("%s: %10s KV buffer is in SYSTEM RAM (%8.2f MiB) - KV accessed over PCIe each step (intentional with --no-kv-offload/kv_on_ram; otherwise check -ngl or layer placement)\n",
+                    __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        }
     }
 
     {
