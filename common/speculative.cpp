@@ -1659,7 +1659,8 @@ public:
 
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
-    int32_t selector_top_k = 0;
+    int32_t selector_top_k    = 0;
+    int32_t selector_row_size = 0;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1669,6 +1670,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+        selector_row_size = llama_model_n_embd_out(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
@@ -1761,7 +1763,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                const float * row = lattice + (size_t) (beg + i) * selector_row_size;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 

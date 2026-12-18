@@ -10,9 +10,11 @@ void llama_model_dflash::load_tensors_dflash2() {
             hparams.dflash_conv_kernel_size <= 0 || hparams.dflash_conv_group_size <= 0) {
         throw std::runtime_error("DFlash2 model is missing conv/selector metadata");
     }
-    if (n_embd < hparams.dflash_selector_top_k * (hparams.dflash_selector_top_k + 1)) {
+    const int64_t row_used = (int64_t) hparams.dflash_selector_top_k * ((int64_t) hparams.dflash_selector_top_k + 1);
+    if (n_embd < row_used) {
         throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
     }
+    hparams.n_embd_out_impl = row_used;
 
     dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
     dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
@@ -123,7 +125,6 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     const auto & hparams = g.hparams;
     const int64_t n_tokens = g.n_tokens;
-    const int64_t n_embd   = g.n_embd;
 
     const int64_t top_k    = hparams.dflash_selector_top_k;
     const int64_t rank     = hparams.dflash_selector_rank;
@@ -185,11 +186,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * row = ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
                 ggml_reshape_3d(ctx0, score, top_k * top_k, n_pos, n_blocks), 0);
-        return ggml_pad(ctx0, row, n_embd - row_used, 0, 0, 0);
+        return row;
     };
 
     ggml_tensor * packed = ggml_fill(ctx0,
-            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
+            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, row_used, 1, n_blocks), 0.0f);
 
     if (block_size > 1) {
         // Position 1 alone: its predecessor is the anchor token, one id per
@@ -206,7 +207,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
     }
 
-    packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+    packed = ggml_reshape_2d(ctx0, packed, row_used, block_size * n_blocks);
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);

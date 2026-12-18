@@ -7,7 +7,7 @@
 | GPU | RTX 4090 24GB，Ada sm_89，Windows WDDM |
 | CPU / 内存 | Ryzen 7 5800X / 128GB |
 | 驱动 / CUDA | 610.88 / 13.5 |
-| 引擎 | `F:\src\llama.cpp`，基线 commit `a96a04d`，Release，CUDA Graph ON |
+| 引擎 | `F:\src\llama.cpp`，基线 commit `d401502` + 本轮工作区优化，Release，CUDA Graph ON |
 | 模型 | Qwen4-35B-A3B UD-IQ4_XS，29.84 GiB，两个 GGUF 分片 |
 | DFlash2 | `dflash-Qwen4-35B-A3B-Q8_0.gguf` |
 | 架构 | qwen4exp，41 层，混合 SSM + 全注意力，MoE 256 专家 top-8，HC，MTP，PLE |
@@ -39,9 +39,9 @@
 | 配置 | short | code | digits | 显存 |
 |---|---:|---:|---:|---:|
 | 35 层 CPU MoE，8 GiB cache，n=4 | 264.3 | 234.7 | 226.6 | 15.7 GiB |
-| **20 层 CPU MoE，8 GiB cache，n=6** | **316.3** | **290.2** | **240.1** | **22.0 GiB** |
+| **20 层 CPU MoE，8 GiB cache，n=6，本轮最终复测** | **313.2** | **296.4** | **244.3** | **22.0 GiB** |
 
-最终配置相对无投机基线提升约 2.31x / 2.12x / 1.75x，并全面超过 MTP n=5。
+最终配置相对无投机基线提升约 2.29x / 2.16x / 1.78x，并全面超过 MTP n=5。最终启用 CUDA 异步特征交接、DFlash2 lattice 瘦身和 QSA 融合。32K 补测 6144 MiB cache 为 312.1 / 289.4 / 244.0，8192 MiB 三项均略高，因此保留 8192 MiB。
 
 启动脚本：`C:\Users\wangx\Desktop\启动Qwen4-32K-optimized.bat`
 
@@ -71,12 +71,12 @@
 | mlock，35 层 CPU MoE，8 GiB cache，attn_mix，n=4 | 238.1 | 211.6 | 200.1 |
 | mlock，40 层 CPU MoE，12 GiB cache，attn_mix，n=4 | 130.8 | 113.2 | 101.8 |
 | mlock，41 层 CPU MoE，12 GiB cache，attn_mix，n=4 | 131.1 | 115.4 | 100.6 |
-| **mlock，35 层 CPU MoE，8 GiB cache，attn_mix，n=6** | **281.9** | **258.0** | **226.4** |
+| **mlock，35 层 CPU MoE，8 GiB cache，attn_mix，n=6，本轮最终复测** | **280.3** | **252.9** | **222.5** |
 | 同上，n=7 | 298.6 | 254.3 | 214.2 |
 
 n=7 的 short 更高，但 code/digits 下降，综合选择 n=6。`GGML_CUDA_GRAPH_OPT=1` 在本机明显回退，最终不启用。40/41 层 CPU MoE 也明显回退，最终选择 35 层。
 
-n=6 最终配置的首轮结果为 226.2 / 244.3 / 211.2 tok/s，三次中位数为 281.9 / 258.0 / 226.4 tok/s。相对无投机基线约为 4.27x / 5.49x / 6.29x。
+最终 n=6 配置相对无投机基线约为 4.25x / 5.38x / 6.18x。最终复测值来自完整优化二进制；表格前面的历史 A/B 保留用于说明参数选择过程，不与最终值混为同一轮测量。
 
 ### DFlash2 特征源验证
 
@@ -108,7 +108,7 @@ FP8 测试使用上游 Qwen4Exp QSA K/V 缩放与 attention scale 传递的最�
 
 `test-kv-cache.exe` 通过。32K、20 层 CPU MoE、8 GiB cache、DFlash2 n=6 下，FP8 的 short/code/digits 中位数为 349.8 / 275.1 / 249.6 tok/s；相对 q4_0 为 +10.6% / -5.2% / +4.0%，不作为当前默认部署。
 
-q4_0 的 86,076-token 恢复码测试通过，精确返回 `NEBULA-739184`；prefill 为 1051.7 tok/s，decode 为 65.5 tok/s。结果位于 `C:\Users\wangx\AppData\Local\Temp\qwen4-long-q4-j9bzvwjm\result.json`。
+最终二进制的 q4_0 86,076-token 恢复码测试通过，精确返回 `NEBULA-739184`；prefill 为 1030.1 tok/s，decode 为 73.7 tok/s，DFlash2 为 66 个草稿 token、接受 15 个。结果位于 `C:\Users\wangx\AppData\Local\Temp\qwen4-long-final-86k-imtop9s3\result.json`。
 
 FP8 在 40 层 CPU MoE、4 GiB cache 下也实际分配了 1,048,576-token 上下文，并通过同一恢复码测试；prefill 为 946.9 tok/s，decode 为 61.5 tok/s，draft 为 16/60 accepted。结果位于 `C:\Users\wangx\AppData\Local\Temp\qwen4-long-fp8-j3o7pch3\result.json`。两次长 prompt 测试的 MoE 参数不同，不将速度差作为 KV 类型的单因素收益。FP8 服务初始化后显存余量降至 0 MiB，日志警告可能发生系统内存回退，因此不推荐该 1M 配置。单个恢复码通过也不足以证明未校准 FP8 全面无损。
 
@@ -118,13 +118,16 @@ FP8 在 40 层 CPU MoE、4 GiB cache 下也实际分配了 1,048,576-token 上�
 - NInfer 官方 NVFP4 W4A4 路径面向 Blackwell，routed experts 还需离线激活校准。当前 RTX 4090 sm_89 + Windows 无法直接部署该路径，本机没有 NVFP4 实测结果。
 - NInfer 官方 Qwen4 `.ninfer` 产物约 31.86 GiB，其中 PLE 约 10.73 GiB；其 RTX 5090 数据不能直接外推到 RTX 4090。
 
-## 后续源码优化候选
+## 本轮源码优化与消融结论
 
-1. **DFlash2 动态卷积融合**：llama.cpp 当前由多轮 `cont/repeat/pad/mul/add` 构成；NInfer 使用 `rmsnorm_dynamic_grouped_conv_prepare` 和 `linear_dynamic_grouped_conv_add` 融合路径。
-2. **DFlash2 selector 设备侧执行**：llama.cpp 将 lattice 传回 CPU 逐位置 walk；NInfer 使用 `candidate_selector_path` 和 `accept_sparse`。
-3. **Host PLE 异步流水线**：NInfer 具备常驻紧排表、并行行解码、准备槽、独立传输 stream 和按块预取；llama.cpp 当前主机查表与 PCIe 路径仍有优化空间。
-4. **QKV/RoPE 与 HC mixer 融合**：NInfer 使用 `linear_split`、`rmsnorm_rope` 等专用 CUDA 路径；先用 profiler 确认占比再实施。
-5. **MoE cache 自动调参**：可复用 `scripts/moe-cache-tune.py` 测量 cache miss 上传与 CPU share，但本机 pinned experts 默认 CPU share=0 已是合理起点。
+1. **CUDA 异步特征交接：采用。** 默认使用 device event wait 交接 DFlash2 目标特征与 `h_nextn`，`LLAMA_DFLASH_ASYNC=0` 可回退。32K 三个负载收益 +0.6% / +0.8% / +1.0%，1M 为 +0.6% / +1.1% / +2.3%；开关组正文、reasoning 和接受率一致。
+2. **DFlash2 lattice 行宽瘦身：采用。** 行宽由 hidden size 改为 `top_k * (top_k + 1)`，CPU 使用同一行宽寻址。32K 收益 -1.1% / +2.9% / +1.7%，1M 为 +3.0% / -0.1% / +2.2%；固定请求正文和 reasoning 一致。
+3. **QSA 融合：继续采用基线已有能力。** 1M 容量、21,564-token 输入下，融合相对回退的 prefill 为 23.0x，decode 为 241.3x；两项融合一起关闭，不能拆分单项贡献。
+4. **MoE cache：最终两个版本均使用 8192 MiB。** 自动调参器在大缓存档异常退出，没有采用自动推荐值；修复了其 free VRAM 重复扣减问题，最终容量由固定负载手工实测决定。
+5. **自适应草稿长度：未采用，代码已撤回。** 最终请求级方案在 1M 三个负载下降 6.5% / 1.7% / 3.1%。
+6. **PLE 增量 XOR 和数组复用：未采用，代码已撤回。** 21K prefill 下降 0.8%，86K 下降 1.0%。完整 PLE 异步流水线、完整 GPU selector 和新的动态卷积 kernel 也未采用。
+
+完整单项数据、未采用项目原因和模型效果验证见 `ablation-report-qwen4.md`。
 
 ## 验证范围
 

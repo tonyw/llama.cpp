@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -26,6 +27,26 @@
 //
 // llama_context
 //
+
+static bool llama_backend_supports_async_handoff(ggml_backend_t backend) {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_DFLASH_ASYNC");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || backend == nullptr) {
+        return false;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return false;
+    }
+
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    return props.caps.async && props.caps.events;
+}
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
@@ -2390,7 +2411,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
-        if (inject_backend) {
+        if (inject_backend && llama_backend_supports_async_handoff(layer_inp_backend) && llama_backend_supports_async_handoff(inject_backend)) {
+            ggml_backend_event_wait(layer_inp_backend, inject_src->ev_layer_inp_written.get());
+        } else if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
             ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
@@ -2409,7 +2432,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            if (llama_backend_supports_async_handoff(h_nextn_backend) && llama_backend_supports_async_handoff(state_backend)) {
+                ggml_backend_event_wait(h_nextn_backend, state_src->ev_h_nextn_written.get());
+            } else {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
